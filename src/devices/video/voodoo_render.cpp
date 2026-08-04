@@ -831,54 +831,40 @@ void rasterizer_texture::recompute(voodoo_regs const &regs, u8 *ram, u32 mask, r
 	auto const texmode = regs.texture_mode();
 	int bppscale = texmode.format() >> 3;
 
-	// start with the base of LOD 0
-	u32 base = regs.texture_baseaddr();
-	if (addrshift == 0 && BIT(base, 0) != 0)
+	// fetch the base address selected for each LOD range
+	u32 lodbase[4];
+	lodbase[0] = regs.texture_baseaddr();
+	if (addrshift == 0 && BIT(lodbase[0], 0) != 0)
 		fatalerror("Unsupported tiled texture in Voodoo device");
-	base = (base & addrmask) << addrshift;
-	m_lodoffset[0] = base & mask;
+	lodbase[0] = (lodbase[0] & addrmask) << addrshift;
 
-	// LODs 1-3 are different depending on whether we are in multitex mode
 	// Several Voodoo 2 games leave the upper bits of TLOD == 0xff, meaning we think
-	// they want multitex mode when they really don't -- disable for now
-	// Enable for Voodoo 3 or Viper breaks - VL.
-	// Add check for upper nibble not equal to zero to fix funkball -- TG
-	if (texlod.tmultibaseaddr() && texlod.magic() == 0)
+	// they want multibase mode when they really don't.
+	bool const multibase = texlod.tmultibaseaddr() && texlod.magic() == 0;
+	if (multibase)
 	{
-		// TODO: konami/viper.cpp still don't work right here
-		// it seems to expect relative offsets in every game,
-		// where the base addresses are actually set with negative numbers
-		// (i.e. 0xff0000, 0xffc000, 0xfff000 ...)
-		base = (regs.texture_baseaddr_1() & addrmask) << addrshift;
-		m_lodoffset[1] = base & mask;
-		base = (regs.texture_baseaddr_2() & addrmask) << addrshift;
-		m_lodoffset[2] = base & mask;
-		base = (regs.texture_baseaddr_3_8() & addrmask) << addrshift;
-		m_lodoffset[3] = base & mask;
+		lodbase[1] = (regs.texture_baseaddr_1() & addrmask) << addrshift;
+		lodbase[2] = (regs.texture_baseaddr_2() & addrmask) << addrshift;
+		lodbase[3] = (regs.texture_baseaddr_3_8() & addrmask) << addrshift;
 	}
 	else
 	{
-		if (m_lodmask & (1 << 0))
-			base += (((m_wmask >> 0) + 1) * ((m_hmask >> 0) + 1)) << bppscale;
-		m_lodoffset[1] = base & mask;
-		if (m_lodmask & (1 << 1))
-			base += (((m_wmask >> 1) + 1) * ((m_hmask >> 1) + 1)) << bppscale;
-		m_lodoffset[2] = base & mask;
-		if (m_lodmask & (1 << 2))
-			base += (((m_wmask >> 2) + 1) * ((m_hmask >> 2) + 1)) << bppscale;
-		m_lodoffset[3] = base & mask;
+		lodbase[1] = lodbase[2] = lodbase[3] = lodbase[0];
 	}
 
-	// remaining LODs make sense
-	for (int lod = 4; lod <= 8; lod++)
+	// The selected base is biased so the normal cumulative LOD offset still applies.
+	// This permits independently locating LODs 0, 1, 2, and the contiguous 3-8 group.
+	u32 offset = 0;
+	for (int lod = 0; lod <= 8; lod++)
 	{
-		if (m_lodmask & (1 << (lod - 1)))
+		m_lodoffset[lod] = (lodbase[(lod < 3) ? lod : 3] + offset) & mask;
+		if (m_lodmask & (1 << lod))
 		{
-			u32 size = ((m_wmask >> (lod - 1)) + 1) * ((m_hmask >> (lod - 1)) + 1);
-			if (size < 4) size = 4;
-			base += size << bppscale;
+			u32 size = ((m_wmask >> lod) + 1) * ((m_hmask >> lod) + 1);
+			if (lod >= 3 && size < 4)
+				size = 4;
+			offset += size << bppscale;
 		}
-		m_lodoffset[lod] = base & mask;
 	}
 
 	// compute the detail parameters
