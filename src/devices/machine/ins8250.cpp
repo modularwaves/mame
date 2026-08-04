@@ -805,6 +805,7 @@ void ns16550_device::set_fcr(u8 data)
 		std::fill(std::begin(m_rfifo), std::end(m_rfifo), 0);
 		std::fill(std::begin(m_efifo), std::end(m_efifo), 0);
 		m_rhead = m_rtail = m_rnum = 0;
+		m_regs.lsr &= ~INS8250_LSR_DR;
 		clear_int(COM_INT_PENDING_CHAR_TIMEOUT | COM_INT_PENDING_RECEIVED_DATA_AVAILABLE);
 		m_timeout->adjust(attotime::never);
 	}

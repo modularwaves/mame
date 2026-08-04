@@ -426,6 +426,102 @@ The golf club acts like a LED gun. PCB power input is 12V.
 
 namespace {
 
+class p911_sensor_device : public device_t, public device_serial_interface
+{
+public:
+	p911_sensor_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
+
+	auto tx_cb() { return m_tx_cb.bind(); }
+
+protected:
+	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
+	virtual void device_start() override ATTR_COLD;
+	virtual void device_reset() override ATTR_COLD;
+	virtual void tra_callback() override { m_tx_cb(transmit_register_get_data_bit()); }
+	virtual void tra_complete() override;
+
+private:
+	TIMER_CALLBACK_MEMBER(start_transmit);
+
+	devcb_write_line m_tx_cb;
+	emu_timer *m_start_timer = nullptr;
+	required_ioport m_motion_x;
+	required_ioport m_motion_y;
+	uint8_t m_packet_pos = 0;
+};
+
+DEFINE_DEVICE_TYPE_PRIVATE(P911_SENSOR, p911_sensor_device, p911_sensor_device, "p911_sensor", "Police 911 Body Sensor")
+
+static INPUT_PORTS_START(p911_sensor)
+	PORT_START("MOTION_X")
+	PORT_BIT(0xff, 0x80, IPT_AD_STICK_X) PORT_NAME("Body Lean Left/Right") PORT_PLAYER(1)
+		PORT_MINMAX(0x50, 0xb0) PORT_SENSITIVITY(100) PORT_KEYDELTA(12) PORT_CENTERDELTA(12)
+		PORT_CODE_DEC(KEYCODE_A) PORT_CODE_INC(KEYCODE_D)
+		PORT_CODE_DEC(JOYCODE_X_LEFT_SWITCH) PORT_CODE_INC(JOYCODE_X_RIGHT_SWITCH)
+
+	PORT_START("MOTION_Y")
+	PORT_BIT(0xff, 0x80, IPT_AD_STICK_Y) PORT_NAME("Body Stand/Crouch") PORT_PLAYER(1)
+		PORT_MINMAX(0x50, 0xb0) PORT_SENSITIVITY(100) PORT_KEYDELTA(12) PORT_CENTERDELTA(12)
+		PORT_CODE_DEC(KEYCODE_W) PORT_CODE_INC(KEYCODE_S)
+		PORT_CODE_DEC(JOYCODE_Y_UP_SWITCH) PORT_CODE_INC(JOYCODE_Y_DOWN_SWITCH)
+INPUT_PORTS_END
+
+p911_sensor_device::p911_sensor_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
+	: device_t(mconfig, P911_SENSOR, tag, owner, clock)
+	, device_serial_interface(mconfig, *this)
+	, m_tx_cb(*this)
+	, m_motion_x(*this, "MOTION_X")
+	, m_motion_y(*this, "MOTION_Y")
+{
+}
+
+ioport_constructor p911_sensor_device::device_input_ports() const
+{
+	return INPUT_PORTS_NAME(p911_sensor);
+}
+
+void p911_sensor_device::device_start()
+{
+	m_start_timer = timer_alloc(FUNC(p911_sensor_device::start_transmit), this);
+	save_item(NAME(m_packet_pos));
+}
+
+void p911_sensor_device::device_reset()
+{
+	set_data_frame(1, 8, PARITY_NONE, STOP_BITS_1);
+	set_tra_rate(19'660'800, 16 * 26);
+	m_packet_pos = 0;
+	m_tx_cb(1);
+	m_start_timer->adjust(attotime::from_seconds(5));
+}
+
+TIMER_CALLBACK_MEMBER(p911_sensor_device::start_transmit)
+{
+	const int x = int(m_motion_x->read()) - 0x80;
+	const int y = int(m_motion_y->read()) - 0x80;
+	const uint8_t packet[4] =
+	{
+		0x00,
+		0x00,
+		uint8_t(std::clamp(0x80 + y + x, 0x21, 0xfc)),
+		uint8_t(std::clamp(0x80 + y - x, 0x21, 0xfc))
+	};
+	transmit_register_setup(packet[m_packet_pos++]);
+}
+
+void p911_sensor_device::tra_complete()
+{
+	if (m_packet_pos < 4)
+	{
+		start_transmit(0);
+	}
+	else
+	{
+		m_packet_pos = 0;
+		m_start_timer->adjust(attotime::from_hz(10));
+	}
+}
+
 #define PCI_CLOCK           (XTAL(33'868'800))
 #define SDRAM_CLOCK         (PCI_CLOCK * 3) // Main SDRAMs run at 100 MHz
 #define TIMER_CLOCK         (SDRAM_CLOCK / 8)
@@ -457,6 +553,7 @@ public:
 	void viper_ppp(machine_config &config) ATTR_COLD;
 	void viper_omz(machine_config &config) ATTR_COLD;
 	void viper_fullbody(machine_config &config) ATTR_COLD;
+	void viper_p911(machine_config &config) ATTR_COLD;
 	void viper_fbdongle(machine_config &config) ATTR_COLD;
 
 	void init_viper() ATTR_COLD;
@@ -2576,9 +2673,16 @@ void viper_state::viper_fullbody(machine_config &config)
 	DMADAC(config.replace(), "dacr").add_route(ALL_OUTPUTS, "speaker", 1.0, 1);
 }
 
-void viper_state::viper_fbdongle(machine_config &config)
+void viper_state::viper_p911(machine_config &config)
 {
 	viper_fullbody(config);
+	p911_sensor_device &sensor(P911_SENSOR(config, "p911_sensor"));
+	sensor.tx_cb().set("duart_com:chan1", FUNC(ns16550_device::rx_w));
+}
+
+void viper_state::viper_fbdongle(machine_config &config)
+{
+	viper_p911(config);
 	DS2430A(config, m_ds2430_ext);
 }
 
@@ -3225,13 +3329,13 @@ GAME(2001, jpark3u,   jpark3,    viper,     jpark3,     viper_state, init_viperc
 GAME(2001, mocapglf,  kviper,    viper_omz, mocapglf,   viper_subscreen_state, init_vipercf,  ROT90, "Konami", "Mocap Golf (ver EAA:B)", MACHINE_NOT_WORKING)
 GAME(2001, mocapb,    kviper,    viper_fullbody, mocapb,     viper_state, init_vipercf,  ROT90, "Konami", "Mocap Boxing (ver AAB)", MACHINE_NOT_WORKING)
 GAME(2001, mocapbj,   mocapb,    viper_fullbody, mocapb,     viper_state, init_vipercf,  ROT90, "Konami", "Mocap Boxing (ver JAA)", MACHINE_NOT_WORKING)
-GAME(2000, p911,      kviper,    viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver AAE)", MACHINE_NOT_WORKING)
-GAME(2000, p911k,     p911,      viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver KAE)", MACHINE_NOT_WORKING)
-GAME(2000, p911ac,    p911,      viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver AAC)", MACHINE_NOT_WORKING)
-GAME(2000, p911kc,    p911,      viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver KAC)", MACHINE_NOT_WORKING)
-GAME(2000, p911ud,    p911,      viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "Police 911 (ver UAD)", MACHINE_NOT_WORKING)
-GAME(2000, p911ed,    p911,      viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "Police 24/7 (ver EAD)", MACHINE_NOT_WORKING)
-GAME(2000, p911j,     p911,      viper_fullbody,     p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver JAE)", MACHINE_NOT_WORKING)
+GAME(2000, p911,      kviper,    viper_p911,         p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver AAE)", MACHINE_NOT_WORKING)
+GAME(2000, p911k,     p911,      viper_p911,         p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver KAE)", MACHINE_NOT_WORKING)
+GAME(2000, p911ac,    p911,      viper_p911,         p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver AAC)", MACHINE_NOT_WORKING)
+GAME(2000, p911kc,    p911,      viper_p911,         p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver KAC)", MACHINE_NOT_WORKING)
+GAME(2000, p911ud,    p911,      viper_p911,         p911,       viper_state, init_vipercf,  ROT90, "Konami", "Police 911 (ver UAD)", MACHINE_NOT_WORKING)
+GAME(2000, p911ed,    p911,      viper_p911,         p911,       viper_state, init_vipercf,  ROT90, "Konami", "Police 24/7 (ver EAD)", MACHINE_NOT_WORKING)
+GAME(2000, p911j,     p911,      viper_p911,         p911,       viper_state, init_vipercf,  ROT90, "Konami", "The Keisatsukan: Shinjuku 24-ji (ver JAE)", MACHINE_NOT_WORKING)
 GAME(2001, p9112,     kviper,    viper_fbdongle,     p9112,      viper_state, init_vipercf,  ROT90, "Konami", "Police 911 2 (VER. UAA:B)", MACHINE_NOT_WORKING)
 GAME(2001, sscopex,   kviper,    viper,     sscopex,    viper_subscreen_state, init_vipercf,  ROT0,  "Konami", "Silent Scope EX (ver EAC 1.20)", MACHINE_NOT_WORKING)
 GAME(2001, sscopexu,  sscopex,   viper,     sscopex,    viper_subscreen_state, init_vipercf,  ROT0,  "Konami", "Silent Scope EX (ver UAC 1.20)", MACHINE_NOT_WORKING)
